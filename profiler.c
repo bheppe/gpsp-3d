@@ -41,6 +41,17 @@ static prof_t t_begin, t_emu_done, t_aud_done, t_last_end;
 static bool skip_gap = true;
 static u32 frames, windows;
 
+/* Single slow frames, which the averages hide: per log entry, how many
+ * frames took over HITCH_MS from one frame's end to the next (a missed
+ * screen refresh, seen as a hitch), and where the slowest one's time went. */
+#define HITCH_MS 25.0f
+static prof_t f_gap, f_video0, f_sound0, f_xlate0;
+static u32 f_ramfl0, f_romfl0, f_pages0;
+static bool f_period_ok;
+static u32 hitch_count;
+static struct { float total, wait, cpu, gfx, snd, jit, aud, out; u32 ramfl, romfl, pages; } worst;
+static float raw_ms(prof_t t) { return (float)(t / PROF_TICKS_PER_MS); }
+
 static struct { u32 key; u32 count; } hot[PROF_HOT_SIZE];
 static u32 hot_total;
 
@@ -126,9 +137,38 @@ void prof_frame_begin(void)
    if (!prof_enabled)
       return;
    t_begin = prof_now();
-   if (!skip_gap)
-      gap_ticks += t_begin - t_last_end;
+   f_gap = skip_gap ? 0 : t_begin - t_last_end;
+   gap_ticks += f_gap;
+   /* over 250 ms outside the core is a pause (menu, HOME), not a hitch */
+   f_period_ok = !skip_gap && raw_ms(f_gap) < 250.0f;
    skip_gap = false;
+   f_video0 = prof_video; f_sound0 = prof_sound; f_xlate0 = prof_xlate;
+   f_ramfl0 = prof_ram_flushes; f_romfl0 = prof_rom_flushes; f_pages0 = prof_ram_pages;
+}
+
+/* this frame against the slowest one so far in this log entry */
+static void note_frame(prof_t t_end)
+{
+   float total, gfx, snd, jit;
+   if (!f_period_ok)
+      return;
+   total = raw_ms(f_gap + (t_end - t_begin));
+   if (total > HITCH_MS)
+      hitch_count++;
+   if (total <= worst.total)
+      return;
+   gfx = raw_ms(prof_video - f_video0);
+   snd = raw_ms(prof_sound - f_sound0);
+   jit = raw_ms(prof_xlate - f_xlate0);
+   worst.total = total;
+   worst.wait = raw_ms(f_gap);
+   worst.gfx = gfx; worst.snd = snd; worst.jit = jit;
+   worst.cpu = raw_ms(t_emu_done - t_begin) - gfx - snd - jit;
+   worst.aud = raw_ms(t_aud_done - t_emu_done);
+   worst.out = raw_ms(t_end - t_aud_done);
+   worst.ramfl = prof_ram_flushes - f_ramfl0;
+   worst.romfl = prof_rom_flushes - f_romfl0;
+   worst.pages = prof_ram_pages - f_pages0;
 }
 
 void prof_mark_emu_done(void)   { if (prof_enabled) t_emu_done = prof_now(); }
@@ -149,7 +189,7 @@ static bool code_region(u32 addr)
  * could stall or freeze a game). If the buffer fills, later reports are
  * dropped until the next flush. */
 bool prof_defer_log = false;
-static char plog[24 * 1024];
+static char plog[64 * 1024];   /* about 5 minutes of reports */
 static size_t plog_len;
 
 static void pf(const char *fmt, ...)
@@ -207,6 +247,14 @@ static void write_log(float cpu, float gfx, float snd, float jit,
               "halt %u%% ramflush %u romflush %u rampages %u reused %u | vram code %.2f smc %.2f (part of cpu)\n",
          cpu, gfx, snd, jit, out, aud, wait, halt_pct,
          prof_ram_flushes, prof_rom_flushes, prof_ram_pages, prof_ram_reused, last_vram, last_smc);
+
+   /* the slowest single frame since the last entry (frame end to frame end) */
+   pf("  frames over %.0f ms: %u | slowest %.1f ms: wait %.1f cpu %.1f gfx %.1f snd %.1f jit %.1f "
+      "out %.1f aud %.1f | ramflush %u romflush %u rampages %u\n",
+         HITCH_MS, hitch_count, worst.total, worst.wait, worst.cpu, worst.gfx, worst.snd,
+         worst.jit, worst.out, worst.aud, worst.ramfl, worst.romfl, worst.pages);
+   hitch_count = 0;
+   memset(&worst, 0, sizeof(worst));
 
    /* RAM flushes since the last entry: which GBA code wrote over translated
     * code, and how much RAM code there was to throw away */
@@ -283,6 +331,7 @@ void prof_frame_end(void)
    if (!prof_enabled)
       return;
    t_end = prof_now();
+   note_frame(t_end);
    emu_ticks += t_emu_done - t_begin;
    aud_ticks += t_aud_done - t_emu_done;
    out_ticks += t_end - t_aud_done;

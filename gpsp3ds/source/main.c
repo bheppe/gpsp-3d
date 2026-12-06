@@ -164,6 +164,7 @@ static int opt_crt;           /* screen effect (GPU display): 0 Off, 1 Scanlines
 #define FX_COUNT 6
 static int opt_overlay;       /* 1: draw overlay.png (or overlays/<game>.png) over the top screen */
 static int opt_audio_stretch = 1; /* slow the sound down instead of crackling */
+static int opt_pace_screen = 1;   /* pace the game to the screen (smooth), not the sound (exact GBA speed) */
 static int opt_gapfill = 1;   /* 3D: fill seams between layers */
 static int opt_lowprio;       /* core-2 render thread below system services (slower: off) */
 static int opt_profiler = 1;
@@ -171,6 +172,7 @@ static int opt_colorcorr;     /* colour style: 0 Original, 1 GBA soft, 2 GBA scr
 static int opt_sat = 100;     /* saturation % */
 static int opt_bright = 100;  /* brightness % (gamma) */
 static int opt_core2 = 1;   /* draw on the second CPU core */
+static int render_core;     /* core the renderer runs on: 0 none, 1 shared system core, 2 New 3DS's own core */
 static int opt_display;     /* forward: defined with the display code */
 /* where saves and states go (empty: RetroArch's save folder or next to the
  * ROM) and the saves' extension (empty: srm) */
@@ -464,6 +466,8 @@ static void config_load(void)
          opt_crt = clampi(atoi(eq), 0, FX_COUNT - 1);
       else if (!strcmp(line, "audio_stretch"))
          opt_audio_stretch = atoi(eq) ? 1 : 0;
+      else if (!strcmp(line, "pace_screen"))
+         opt_pace_screen = atoi(eq) ? 1 : 0;
       else if (!strcmp(line, "3d_gap_fill"))
          opt_gapfill = atoi(eq) ? 1 : 0;
       else if (!strcmp(line, "core2_low_prio"))
@@ -500,6 +504,7 @@ static void config_save(void)
          cur_dir, opt_frameskip, opt_profiler, opt_colorcorr, opt_core2, opt_display, opt_gpu,
          opt_slot, opt_smooth, opt_audio_stretch, opt_lowprio, opt_sat, opt_bright, opt_gapfill, opt_crt,
          opt_ff_toggle, opt_ff_speed, opt_overlay, opt_update, opt_rtc, opt_rtc_days, opt_rtc_hours, opt_intro, opt_bottom);
+   fprintf(f, "pace_screen=%d\n", opt_pace_screen);
    /* no menu entries for these: written even when empty so they can be found */
    fprintf(f, "save_dir=%s\nstate_dir=%s\nsave_ext=%s\n", opt_save_dir, opt_state_dir, opt_save_ext);
    {
@@ -1911,18 +1916,143 @@ static size_t sram_file_size(size_t n)
    return real < n ? real : n;
 }
 
+/* Writing the save file takes 150-200 ms on the SD card, and games like
+ * Fire Emblem change their save memory (suspend data) at every turn and
+ * unit move, so writing it from the game loop showed as a hitch each time.
+ * The game loop now only copies the save memory (fast) and this thread
+ * writes the copy. Everything else (menu, sleep, HOME, closing the game)
+ * waits for that write, then writes on the spot as before. */
+#define SAVE_BG_MAX (128 * 1024)
+static Thread     save_thread;
+static bool       save_thread_tried;
+static LightLock  save_lock;
+static LightEvent save_wake;      /* a copy is queued, or quit */
+static LightEvent save_idle;      /* nothing queued or being written */
+static u8        *save_buf;       /* the queued copy */
+static u8        *save_wbuf;      /* the copy being written */
+static size_t     save_len;
+static char       save_qpath[512];
+static bool       save_queued, save_quit;
+static volatile bool save_failed; /* the last background write failed: write again */
+
+static void save_worker(void *arg)
+{
+   char   path[512];
+   size_t len;
+   FILE  *f;
+   (void)arg;
+   for (;;)
+   {
+      LightEvent_Wait(&save_wake);
+      LightLock_Lock(&save_lock);
+      if (save_quit)
+      {
+         LightLock_Unlock(&save_lock);
+         break;
+      }
+      if (!save_queued)
+      {
+         LightLock_Unlock(&save_lock);
+         continue;
+      }
+      len = save_len;
+      memcpy(save_wbuf, save_buf, len);
+      memcpy(path, save_qpath, sizeof(path));
+      save_queued = false;
+      LightLock_Unlock(&save_lock);
+
+      f = fopen(path, "wb");
+      if (!f || fwrite(save_wbuf, 1, len, f) != len)
+         save_failed = true;
+      if (f && fclose(f))
+         save_failed = true;
+
+      LightLock_Lock(&save_lock);
+      if (!save_queued)
+         LightEvent_Signal(&save_idle);
+      LightLock_Unlock(&save_lock);
+   }
+}
+
+/* Start the writer the first time it's needed. If it can't start, saves
+ * are written from the game loop as before. */
+static bool save_worker_start(void)
+{
+   s32 prio = 0x30;
+   if (save_thread || save_thread_tried)
+      return save_thread != NULL;
+   save_thread_tried = true;
+   save_buf  = (u8*)malloc(SAVE_BG_MAX);
+   save_wbuf = (u8*)malloc(SAVE_BG_MAX);
+   if (!save_buf || !save_wbuf)
+      goto fail;
+   LightLock_Init(&save_lock);
+   LightEvent_Init(&save_wake, RESET_ONESHOT);
+   LightEvent_Init(&save_idle, RESET_STICKY);
+   LightEvent_Signal(&save_idle);
+   svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+   /* below the game loop, on its core: it runs while the loop waits for
+    * the screen, and mostly waits for the SD card itself */
+   save_thread = threadCreate(save_worker, NULL, 32 * 1024,
+         prio < 0x3F ? prio + 1 : 0x3F, -2, false);
+   if (save_thread)
+      return true;
+fail:
+   free(save_buf);
+   free(save_wbuf);
+   save_buf = save_wbuf = NULL;
+   return false;
+}
+
+/* wait until the background write (if any) is on the SD card */
+static void save_worker_drain(void)
+{
+   if (save_thread)
+      LightEvent_Wait(&save_idle);
+}
+
+static void save_worker_stop(void)
+{
+   if (!save_thread)
+      return;
+   save_worker_drain();
+   LightLock_Lock(&save_lock);
+   save_quit = true;
+   LightLock_Unlock(&save_lock);
+   LightEvent_Signal(&save_wake);
+   threadJoin(save_thread, U64_MAX);
+   threadFree(save_thread);
+   save_thread = NULL;
+   free(save_buf);
+   free(save_wbuf);
+   save_buf = save_wbuf = NULL;
+}
+
+/* whether the save memory needs writing (hash h); a failed background
+ * write counts as a change, so it's written again */
+static bool sram_changed(u32 h)
+{
+   if (save_failed)
+   {
+      save_failed = false;
+      return true;
+   }
+   return h != sram_hash;
+}
+
 static void sram_flush(bool force)
 {
    void  *p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
    size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
    u32    h;
    FILE  *f;
+   save_worker_drain();
    if (!game_loaded || !p || !n)
       return;
    h = hash_mem(p, n);
    /* .sav is only written once the game has changed it: by then the game
     * has used its save memory, so its real size is known */
-   if (h == sram_hash && (!force || strcasecmp(save_ext(), "srm")))
+   if (!sram_changed(h) && (!force || strcasecmp(save_ext(), "srm")))
       return;
    if (!sram_file_size(n))
       return;
@@ -1933,6 +2063,43 @@ static void sram_flush(bool force)
       fclose(f);
       sram_hash = h;
    }
+}
+
+/* from the game loop: queue a copy for the writer thread */
+static void sram_flush_background(void)
+{
+   void  *p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+   size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+   size_t len;
+   u32    h;
+   if (!game_loaded || !p || !n)
+      return;
+   if (!save_worker_start())
+   {
+      sram_flush(false);
+      return;
+   }
+   h = hash_mem(p, n);
+   if (!sram_changed(h))
+      return;
+   len = sram_file_size(n);
+   if (!len)
+      return;
+   if (len > SAVE_BG_MAX)
+   {
+      sram_hash = h ^ 1;   /* not written yet: let sram_flush see a change */
+      sram_flush(false);
+      return;
+   }
+   LightLock_Lock(&save_lock);
+   memcpy(save_buf, p, len);
+   save_len = len;
+   snprintf(save_qpath, sizeof(save_qpath), "%s", save_path);
+   save_queued = true;
+   LightEvent_Clear(&save_idle);
+   LightLock_Unlock(&save_lock);
+   LightEvent_Signal(&save_wake);
+   sram_hash = h;
 }
 
 /* Whether each state slot has a file: 0 unknown, 1 used, 2 empty. Looking
@@ -2057,9 +2224,9 @@ static void apt_hook(APT_HookType hook, void *param)
     * 80% reserved for us, the HOME menu (which runs on that core) crawls.
     * Not for sleep: nothing runs then, and this is a call to the system's
     * APT service in the middle of its sleep handshake. */
-   if (hook == APTHOOK_ONSUSPEND && video_thread_enabled)
+   if (hook == APTHOOK_ONSUSPEND && video_thread_enabled && render_core == 1)
       APT_SetAppCpuTimeLimit(30);
-   else if (hook == APTHOOK_ONRESTORE && video_thread_enabled)
+   else if (hook == APTHOOK_ONRESTORE && video_thread_enabled && render_core == 1)
       APT_SetAppCpuTimeLimit(80);
 }
 
@@ -2585,21 +2752,34 @@ static void core2_test(char *out, size_t outlen)
       strncat(out, tmp, outlen - strlen(out) - 1);
    }
    /* the threaded renderer needs its 80% back */
-   APT_SetAppCpuTimeLimit(video_thread_enabled ? 80 : (old_limit ? old_limit : 30));
+   APT_SetAppCpuTimeLimit((video_thread_enabled && render_core == 1) ? 80 : (old_limit ? old_limit : 30));
 }
 
 static void core2_apply(void)
 {
    if (opt_core2 && !video_thread_enabled)
    {
+      bool n3ds = false;
       video_thread_set_low_priority(opt_lowprio);
-      if (video_thread_start(1) != 0)
+      APT_CheckNew3DS(&n3ds);
+      /* New 3DS: draw on the third core (index 2), which is the app's alone
+       * (CanAccessCore2 in the CIA's exheader; a 3dsx gets it if its launcher
+       * allows). If the system refuses, fall back to the shared system core. */
+      render_core = 0;
+      if (n3ds && video_thread_start(2) == 0)
+         render_core = 2;
+      else if (video_thread_start(1) == 0)
+         render_core = 1;
+      if (!render_core)
          opt_core2 = 0;   /* could not start: keep drawing on the main core */
       else
-         video_thread_set_frame_hook(frame_hook, NULL);   /* screen copy on core 2 too */
+         video_thread_set_frame_hook(frame_hook, NULL);   /* screen copy on that core too */
    }
    else if (!opt_core2 && video_thread_enabled)
+   {
       video_thread_stop();
+      render_core = 0;
+   }
 }
 
 static void d3_set_style(int style)
@@ -2757,7 +2937,7 @@ enum {
    /* 3D */
    M_3D, M_3DPCT, M_3DMETHOD, M_3DSMART, M_3DSTYLE, M_L0, M_L1, M_L2, M_L3, M_SPRITE, M_FOCUS, M_TILT, M_GAPFILL, M_PERGAME, M_3DRESET,
    /* Speed */
-   M_SKIP, M_ASTRETCH, M_FFMODE, M_FFSPEED,
+   M_SKIP, M_ASTRETCH, M_PACE, M_FFMODE, M_FFSPEED,
    /* Keys */
    M_KPERGAME, M_K0, M_K1, M_K2, M_K3, M_K4, M_K5, M_K6, M_K7, M_K8, M_K9, M_KRESET,
    /* System */
@@ -2927,6 +3107,7 @@ static void menu_build(int tab)
       case 3:
          mrow_choice(M_SKIP, "Frame skip", opt_frameskip ? "Auto" : "Off", "Auto: if a frame can't be drawn in time,\nskip drawing it so the game stays at 60.");
          mrow_choice(M_ASTRETCH, "Audio when slow", opt_audio_stretch ? "Stretch" : "Normal", "Stretch: if the game runs slow, slow the\nsound down instead of crackling.");
+         mrow_choice(M_PACE, "Frame pacing", opt_pace_screen ? "Screen" : "Sound", "Screen: smooth (sound 0.2% faster).\nSound: exact GBA speed, can judder.");
          {
             static const char *speeds[4] = { "Max", "2x", "3x", "4x" };
             static char ffh[96];
@@ -3126,6 +3307,7 @@ static const char *menu_change(int id, int dir, bool has_value, int value)
          break;
       case M_SKIP:     opt_frameskip ^= 1; break;
       case M_ASTRETCH: opt_audio_stretch ^= 1; break;
+      case M_PACE:     opt_pace_screen ^= 1; break;
       case M_FFMODE:   opt_ff_toggle ^= 1; ff_on = false; break;
       case M_K0: case M_K1: case M_K2: case M_K3: case M_K4:
       case M_K5: case M_K6: case M_K7: case M_K8: case M_K9:
@@ -3546,6 +3728,7 @@ resume:
 static float work_ms_avg = 16.0f;   /* main loop time per frame (smoothed) */
 static float emu_ms_avg = 12.0f;    /* the same without waiting for core 2 */
 static int   heavy_frames;
+static int   over_frames;    /* pictures in a row core 2 drew too slowly */
 static bool skip_heavy;      /* core 2 too slow for every frame */
 static int  skip_fits;       /* drawn pictures, for skip_hist */
 static u8   skip_hist[8];    /* frames skipped needed by the last 8 drawn pictures */
@@ -3561,14 +3744,22 @@ static bool frame_skip_plan(void)
       /* too slow if core 2 can't draw a frame in a frame's time, or the
        * whole frame (emulation + showing it) takes longer than 1/60 s */
       u32 c2 = video_thread_last_render_us() + video_thread_last_hook_us();
-      if (!skip_heavy && (c2 > 15500 || work_ms_avg > 16.9f))
+      /* One picture over budget (a hit flash, a burst of new tiles) used to
+       * switch to drawing every other frame for at least 2 seconds. Now a
+       * short spike only costs that frame a small wait: half-rate drawing
+       * starts after 3 slow pictures in a row (or a slow average), and
+       * ends after half a second once a full-rate frame fits again. */
+      if (!skip_heavy)
       {
-         skip_heavy = true;
-         heavy_frames = 0;
+         over_frames = c2 > 15500 ? over_frames + 1 : 0;
+         if (over_frames >= 3 || work_ms_avg > 16.9f)
+         {
+            skip_heavy = true;
+            heavy_frames = 0;
+            over_frames = 0;
+         }
       }
-      /* leave only when a full-rate frame clearly fits on both cores, and
-       * not before 2 seconds, so it doesn't flap on and off */
-      else if (skip_heavy && ++heavy_frames > 120 && c2 < 13500 && emu_ms_avg < 13.5f)
+      else if (++heavy_frames > 30 && c2 < 13500 && emu_ms_avg < 13.5f)
          skip_heavy = false;
    }
    else
@@ -3637,20 +3828,33 @@ static float audio_rate_cur = AUDIO_RATE;
 
 static float audio_q_avg = AUDIO_TARGET;
 
-/* Called once per frame. Normally the game is paced by the sound, so the
- * queue stays near AUDIO_TARGET and the rate is untouched. If the game
- * can't keep up, the queue runs low: the sound is then slowed to the speed
- * the game actually manages, smoothly, so it never runs dry (crackle). */
+/* Frame pacing "Screen": one game frame per refresh of the top screen,
+ * counted by citro3d's VBlank hook (so only with the GPU set up). */
+static bool pace_screen_on(void)
+{
+   return opt_pace_screen && gpu_ok;
+}
+
+/* With screen pacing the game runs at the screen's ~59.83 Hz instead of
+ * the GBA's 59.73 Hz, so it makes its sound ~0.17% faster than 32768 Hz.
+ * The sound is played that much faster too (far too little to hear),
+ * steered on the queue length; otherwise the queue fills up and frames of
+ * sound get dropped (clicks). Starts at the expected 0.165%. */
+static float audio_drc = 0.00165f;
+
+/* Called once per frame. Paced by the sound, the queue stays near
+ * AUDIO_TARGET and the rate is untouched; paced by the screen, the rate
+ * follows the queue (above). If the game can't keep up, the queue runs
+ * low: the sound is then slowed to the speed the game actually manages,
+ * smoothly, so it never runs dry (crackle). */
 static void audio_stretch_update(float work_ms)
 {
-   float rate;
+   float rate, step = AUDIO_RATE * 0.01f;
    work_ms_avg += (work_ms - work_ms_avg) * 0.08f;
    if (!audio_ok)
       return;
    audio_q_avg += ((float)audio_queued() - audio_q_avg) * 0.02f;
-   if (!opt_audio_stretch || audio_q_avg >= 3.0f)
-      rate = AUDIO_RATE;
-   else
+   if (opt_audio_stretch && audio_q_avg < 3.0f)
    {
       /* 3 buffers queued -> full speed, 1.5 -> 60% (balance point found
        * automatically: a lower rate lets the queue grow again) */
@@ -3659,7 +3863,18 @@ static void audio_stretch_update(float work_ms)
       if (f > 1.0f) f = 1.0f;
       rate = AUDIO_RATE * f;
    }
-   if (fabsf(rate - audio_rate_cur) > AUDIO_RATE * 0.01f || (rate == AUDIO_RATE && audio_rate_cur != AUDIO_RATE))
+   else if (pace_screen_on())
+   {
+      float err = audio_q_avg - AUDIO_TARGET;   /* buffers over (+) or under (-) */
+      audio_drc += err * 0.000002f;
+      if (audio_drc < -0.004f) audio_drc = -0.004f;
+      if (audio_drc >  0.006f) audio_drc =  0.006f;
+      rate = AUDIO_RATE * (1.0f + audio_drc + err * 0.0005f);
+      step = 0.5f;   /* follow small changes */
+   }
+   else
+      rate = AUDIO_RATE;
+   if (fabsf(rate - audio_rate_cur) > step || (rate == AUDIO_RATE && audio_rate_cur != AUDIO_RATE))
    {
       audio_rate_cur = rate;
       ndspChnSetRate(0, rate);
@@ -3668,6 +3883,7 @@ static void audio_stretch_update(float work_ms)
 
 static void run_game(void)
 {
+   u32 vblank_seen = gpu_ok ? C3D_FrameCounter(0) : 0;   /* screen pacing: last refresh waited for */
    u64 t_frame0 = svcGetSystemTick(), t_win0 = t_frame0;
    u64 t_core = 0, t_wait = 0, t_rest = 0;
    u64 c2_draw_us = 0, c2_copy_us = 0, c2_wait_us = 0;
@@ -3832,9 +4048,29 @@ static void run_game(void)
          }
       }
 
+      /* Pace to the screen: wait for the next refresh of the top screen, so
+       * each refresh shows a new picture. Paced to the sound (59.73 Hz)
+       * against a screen at ~59.83 Hz, a picture now and then stayed up
+       * for two refreshes, seen as a brief judder at a full 60 fps. If a
+       * refresh already went by during this frame (a slow frame), go on at
+       * once. Give up after 40 ms: the screens may stop while the 3DS goes
+       * to sleep, and an endless wait here would keep it from sleeping.
+       * With little sound queued (a game just started, or after a stall)
+       * don't wait either: the next frames refill the queue at once, so
+       * the sound doesn't run dry or get stretched. */
+      if (pace_screen_on())
+      {
+         if (!audio_ok || audio_queued() >= AUDIO_TARGET - 2)
+         {
+            u64 give_up = svcGetSystemTick() + (u64)(TICKS_PER_MS * 40);
+            while (C3D_FrameCounter(0) == vblank_seen && svcGetSystemTick() < give_up)
+               svcSleepThread(250000);
+         }
+         vblank_seen = C3D_FrameCounter(0);
+      }
       /* Pace to the audio: keep a few buffers queued. When the game can't
        * keep up the queue is already short and we don't wait at all. */
-      if (audio_ok)
+      else if (audio_ok)
       {
          /* At most 3 frames: when the lid closes the system stops the DSP
           * before we get to aptMainLoop(), so the queue never drains, and
@@ -3877,7 +4113,7 @@ static void run_game(void)
          sess_skipped++;
 
       if ((frames_total & 127) == 0)
-         sram_flush(false);
+         sram_flush_background();
       if (frames_total == 180)
          gpu_guard_clear();   /* 3 seconds of frames: the GPU display works */
 
@@ -3920,7 +4156,7 @@ static void run_game(void)
                   (t_blit_acc / TICKS_PER_MS + present_us_acc / 1000.0) / dw);
             h.stat_label[1] = "Waits";
             snprintf(h.stat_value[1], 40, "%.1f ms for core 2", c2_wait_us / 1000.0 / frames);
-            h.stat_label[2] = "Core 2";
+            h.stat_label[2] = render_core == 2 ? "Core 3" : "Core 2";
             if (video_thread_enabled)
                snprintf(h.stat_value[2], 40, "draw %.1f ms   copy %.1f ms",
                      c2_draw_us / 1000.0 / dw, c2_copy_us / 1000.0 / dw);
@@ -3932,7 +4168,7 @@ static void run_game(void)
             else
                snprintf(h.stat_value[3], 40, "%s, every frame", GPU_ACTIVE ? "GPU" : "CPU copy");
             h.stat_label[4] = "Audio";
-            snprintf(h.stat_value[4], 40, "gaps %lu/s   speed %.0f%%",
+            snprintf(h.stat_value[4], 40, "gaps %lu/s   speed %.1f%%",
                   (unsigned long)(audio_underruns - prev_underruns), audio_rate_cur * 100.0 / AUDIO_RATE);
             h.stat_label[5] = "Emulator";
             snprintf(h.stat_value[5], 40, "%.38s", core_msg);
@@ -4125,6 +4361,7 @@ int main(int argc, char **argv)
     * the way out; the system reclaims everything when the app exits. */
    gpu_guard_set("closing: saving");
    game_unload();
+   save_worker_stop();
    config_save();
    update_check_stop();
    /* Shut down in order so the system can close us: stop the core-2 thread

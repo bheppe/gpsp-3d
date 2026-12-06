@@ -104,7 +104,11 @@ What's been reported, what's done, and what's next. Reports come from
 
 | Plan | Status |
 |---|---|
-| **New 3DS: drawing on its own CPU core** instead of sharing core 2 with the system | 📋 |
+| **New 3DS: drawing on its own CPU core** instead of sharing core 2 with the system (falls back to core 2 if refused; the Performance screen says "Core 3" when it works) | 🧪 nickky9x (GitHub) |
+| **Auto frame skip: no 2-second drops for one slow picture**: half-rate drawing starts after 3 slow pictures in a row (was 1) and ends after 0.5 s (was 2 s). Fire Emblem hit flashes, fast map scrolling and SRW OG2 turn changes dropped to 30 fps for 2 s | 🧪 nickky9x (GitHub) |
+| **Profiler: single slow frames**: each `gpsp_profile.txt` entry also counts frames over 25 ms (end to end) and splits the slowest one into wait, cpu, gfx, snd, jit, out, aud and cache flushes. Fire Emblem hitches on map area changes and turn starts that the 5-second averages hide (open_agb_firm is smooth there). Report buffer 24 KB → 64 KB | 🧪 nickky9x (GitHub) |
+| **Save file written in the background**: the game loop wrote the save file itself (every ~2 s when the game had changed its save memory), which took 160-200 ms on the SD card. Fire Emblem changes it at every turn start and unit move, so it hitched there in 2D and 3D. The loop now copies the save memory and a thread writes it; menu, sleep, HOME and closing the game still wait until it's on the card | 🧪 nickky9x (GitHub) |
+| **Frame pacing: Screen / Sound** (**Speed → Frame pacing**, new, default Screen): the game was paced by the sound (GBA 59.73 Hz) while the top screen refreshes at ~59.83 Hz, so now and then a picture stayed up for two refreshes: a brief judder at a full 60 fps. Screen runs one game frame per screen refresh and plays the sound ~0.17% faster to match, steered on the sound queue (too little to hear). Sound keeps the old exact GBA speed. Performance screen shows the sound speed to 0.1% | 🧪 nickky9x (GitHub) |
 | **Dynarec register allocation**: Mario Golf, the Super Mario Galaxy port, Golden Sun and WarioWare: Twisted on Old 3DS (#8, #10) | 📋 |
 
 **Icon Maker v0.2: box art** (released with gpSP 3D v0.1.7)
