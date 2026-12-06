@@ -106,6 +106,7 @@ What's been reported, what's done, and what's next. Reports come from
 |---|---|
 | **New 3DS: drawing on its own CPU core** instead of sharing core 2 with the system (falls back to core 2 if refused; the Performance screen says "Core 3" when it works) | 🧪 nickky9x (GitHub) |
 | **Auto frame skip: no 2-second drops for one slow picture**: half-rate drawing starts after 3 slow pictures in a row (was 1) and ends after 0.5 s (was 2 s). Fire Emblem hit flashes, fast map scrolling and SRW OG2 turn changes dropped to 30 fps for 2 s | 🧪 nickky9x (GitHub) |
+| **Profiler: single slow frames**: each `gpsp_profile.txt` entry also counts frames over 25 ms (end to end) and splits the slowest one into wait, cpu, gfx, snd, jit, out, aud and cache flushes. Fire Emblem hitches on map area changes and turn starts that the 5-second averages hide (open_agb_firm is smooth there). Report buffer 24 KB → 64 KB | 🧪 nickky9x (GitHub) |
 | **Dynarec register allocation**: Mario Golf, the Super Mario Galaxy port, Golden Sun and WarioWare: Twisted on Old 3DS (#8, #10) | 📋 |
 
 **Icon Maker v0.2: box art** (released with gpSP 3D v0.1.7)
