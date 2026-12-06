@@ -1912,18 +1912,143 @@ static size_t sram_file_size(size_t n)
    return real < n ? real : n;
 }
 
+/* Writing the save file takes 150-200 ms on the SD card, and games like
+ * Fire Emblem change their save memory (suspend data) at every turn and
+ * unit move, so writing it from the game loop showed as a hitch each time.
+ * The game loop now only copies the save memory (fast) and this thread
+ * writes the copy. Everything else (menu, sleep, HOME, closing the game)
+ * waits for that write, then writes on the spot as before. */
+#define SAVE_BG_MAX (128 * 1024)
+static Thread     save_thread;
+static bool       save_thread_tried;
+static LightLock  save_lock;
+static LightEvent save_wake;      /* a copy is queued, or quit */
+static LightEvent save_idle;      /* nothing queued or being written */
+static u8        *save_buf;       /* the queued copy */
+static u8        *save_wbuf;      /* the copy being written */
+static size_t     save_len;
+static char       save_qpath[512];
+static bool       save_queued, save_quit;
+static volatile bool save_failed; /* the last background write failed: write again */
+
+static void save_worker(void *arg)
+{
+   char   path[512];
+   size_t len;
+   FILE  *f;
+   (void)arg;
+   for (;;)
+   {
+      LightEvent_Wait(&save_wake);
+      LightLock_Lock(&save_lock);
+      if (save_quit)
+      {
+         LightLock_Unlock(&save_lock);
+         break;
+      }
+      if (!save_queued)
+      {
+         LightLock_Unlock(&save_lock);
+         continue;
+      }
+      len = save_len;
+      memcpy(save_wbuf, save_buf, len);
+      memcpy(path, save_qpath, sizeof(path));
+      save_queued = false;
+      LightLock_Unlock(&save_lock);
+
+      f = fopen(path, "wb");
+      if (!f || fwrite(save_wbuf, 1, len, f) != len)
+         save_failed = true;
+      if (f && fclose(f))
+         save_failed = true;
+
+      LightLock_Lock(&save_lock);
+      if (!save_queued)
+         LightEvent_Signal(&save_idle);
+      LightLock_Unlock(&save_lock);
+   }
+}
+
+/* Start the writer the first time it's needed. If it can't start, saves
+ * are written from the game loop as before. */
+static bool save_worker_start(void)
+{
+   s32 prio = 0x30;
+   if (save_thread || save_thread_tried)
+      return save_thread != NULL;
+   save_thread_tried = true;
+   save_buf  = (u8*)malloc(SAVE_BG_MAX);
+   save_wbuf = (u8*)malloc(SAVE_BG_MAX);
+   if (!save_buf || !save_wbuf)
+      goto fail;
+   LightLock_Init(&save_lock);
+   LightEvent_Init(&save_wake, RESET_ONESHOT);
+   LightEvent_Init(&save_idle, RESET_STICKY);
+   LightEvent_Signal(&save_idle);
+   svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+   /* below the game loop, on its core: it runs while the loop waits for
+    * the screen, and mostly waits for the SD card itself */
+   save_thread = threadCreate(save_worker, NULL, 32 * 1024,
+         prio < 0x3F ? prio + 1 : 0x3F, -2, false);
+   if (save_thread)
+      return true;
+fail:
+   free(save_buf);
+   free(save_wbuf);
+   save_buf = save_wbuf = NULL;
+   return false;
+}
+
+/* wait until the background write (if any) is on the SD card */
+static void save_worker_drain(void)
+{
+   if (save_thread)
+      LightEvent_Wait(&save_idle);
+}
+
+static void save_worker_stop(void)
+{
+   if (!save_thread)
+      return;
+   save_worker_drain();
+   LightLock_Lock(&save_lock);
+   save_quit = true;
+   LightLock_Unlock(&save_lock);
+   LightEvent_Signal(&save_wake);
+   threadJoin(save_thread, U64_MAX);
+   threadFree(save_thread);
+   save_thread = NULL;
+   free(save_buf);
+   free(save_wbuf);
+   save_buf = save_wbuf = NULL;
+}
+
+/* whether the save memory needs writing (hash h); a failed background
+ * write counts as a change, so it's written again */
+static bool sram_changed(u32 h)
+{
+   if (save_failed)
+   {
+      save_failed = false;
+      return true;
+   }
+   return h != sram_hash;
+}
+
 static void sram_flush(bool force)
 {
    void  *p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
    size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
    u32    h;
    FILE  *f;
+   save_worker_drain();
    if (!game_loaded || !p || !n)
       return;
    h = hash_mem(p, n);
    /* .sav is only written once the game has changed it: by then the game
     * has used its save memory, so its real size is known */
-   if (h == sram_hash && (!force || strcasecmp(save_ext(), "srm")))
+   if (!sram_changed(h) && (!force || strcasecmp(save_ext(), "srm")))
       return;
    if (!sram_file_size(n))
       return;
@@ -1934,6 +2059,43 @@ static void sram_flush(bool force)
       fclose(f);
       sram_hash = h;
    }
+}
+
+/* from the game loop: queue a copy for the writer thread */
+static void sram_flush_background(void)
+{
+   void  *p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+   size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+   size_t len;
+   u32    h;
+   if (!game_loaded || !p || !n)
+      return;
+   if (!save_worker_start())
+   {
+      sram_flush(false);
+      return;
+   }
+   h = hash_mem(p, n);
+   if (!sram_changed(h))
+      return;
+   len = sram_file_size(n);
+   if (!len)
+      return;
+   if (len > SAVE_BG_MAX)
+   {
+      sram_hash = h ^ 1;   /* not written yet: let sram_flush see a change */
+      sram_flush(false);
+      return;
+   }
+   LightLock_Lock(&save_lock);
+   memcpy(save_buf, p, len);
+   save_len = len;
+   snprintf(save_qpath, sizeof(save_qpath), "%s", save_path);
+   save_queued = true;
+   LightEvent_Clear(&save_idle);
+   LightLock_Unlock(&save_lock);
+   LightEvent_Signal(&save_wake);
+   sram_hash = h;
 }
 
 /* Whether each state slot has a file: 0 unknown, 1 used, 2 empty. Looking
@@ -3900,7 +4062,7 @@ static void run_game(void)
          sess_skipped++;
 
       if ((frames_total & 127) == 0)
-         sram_flush(false);
+         sram_flush_background();
       if (frames_total == 180)
          gpu_guard_clear();   /* 3 seconds of frames: the GPU display works */
 
@@ -4148,6 +4310,7 @@ int main(int argc, char **argv)
     * the way out; the system reclaims everything when the app exits. */
    gpu_guard_set("closing: saving");
    game_unload();
+   save_worker_stop();
    config_save();
    update_check_stop();
    /* Shut down in order so the system can close us: stop the core-2 thread
