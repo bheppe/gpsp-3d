@@ -104,7 +104,8 @@ What's been reported, what's done, and what's next. Reports come from
 
 | Plan | Status |
 |---|---|
-| **New 3DS: drawing on its own CPU core** instead of sharing core 2 with the system | 📋 |
+| **New 3DS: drawing on its own CPU core** instead of sharing core 2 with the system (falls back to core 2 if refused; the Performance screen says "Core 3" when it works) | 🧪 nickky9x (GitHub) |
+| **Auto frame skip: no 2-second drops for one slow picture**: half-rate drawing starts after 3 slow pictures in a row (was 1) and ends after 0.5 s (was 2 s). Fire Emblem hit flashes, fast map scrolling and SRW OG2 turn changes dropped to 30 fps for 2 s | 🧪 nickky9x (GitHub) |
 | **Dynarec register allocation**: Mario Golf, the Super Mario Galaxy port, Golden Sun and WarioWare: Twisted on Old 3DS (#8, #10) | 📋 |
 
 **Icon Maker v0.2: box art** (released with gpSP 3D v0.1.7)

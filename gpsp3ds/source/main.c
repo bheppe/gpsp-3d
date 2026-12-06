@@ -171,6 +171,7 @@ static int opt_colorcorr;     /* colour style: 0 Original, 1 GBA soft, 2 GBA scr
 static int opt_sat = 100;     /* saturation % */
 static int opt_bright = 100;  /* brightness % (gamma) */
 static int opt_core2 = 1;   /* draw on the second CPU core */
+static int render_core;     /* core the renderer runs on: 0 none, 1 shared system core, 2 New 3DS's own core */
 static int opt_display;     /* forward: defined with the display code */
 /* where saves and states go (empty: RetroArch's save folder or next to the
  * ROM) and the saves' extension (empty: srm) */
@@ -2057,9 +2058,9 @@ static void apt_hook(APT_HookType hook, void *param)
     * 80% reserved for us, the HOME menu (which runs on that core) crawls.
     * Not for sleep: nothing runs then, and this is a call to the system's
     * APT service in the middle of its sleep handshake. */
-   if (hook == APTHOOK_ONSUSPEND && video_thread_enabled)
+   if (hook == APTHOOK_ONSUSPEND && video_thread_enabled && render_core == 1)
       APT_SetAppCpuTimeLimit(30);
-   else if (hook == APTHOOK_ONRESTORE && video_thread_enabled)
+   else if (hook == APTHOOK_ONRESTORE && video_thread_enabled && render_core == 1)
       APT_SetAppCpuTimeLimit(80);
 }
 
@@ -2585,21 +2586,34 @@ static void core2_test(char *out, size_t outlen)
       strncat(out, tmp, outlen - strlen(out) - 1);
    }
    /* the threaded renderer needs its 80% back */
-   APT_SetAppCpuTimeLimit(video_thread_enabled ? 80 : (old_limit ? old_limit : 30));
+   APT_SetAppCpuTimeLimit((video_thread_enabled && render_core == 1) ? 80 : (old_limit ? old_limit : 30));
 }
 
 static void core2_apply(void)
 {
    if (opt_core2 && !video_thread_enabled)
    {
+      bool n3ds = false;
       video_thread_set_low_priority(opt_lowprio);
-      if (video_thread_start(1) != 0)
+      APT_CheckNew3DS(&n3ds);
+      /* New 3DS: draw on the third core (index 2), which is the app's alone
+       * (CanAccessCore2 in the CIA's exheader; a 3dsx gets it if its launcher
+       * allows). If the system refuses, fall back to the shared system core. */
+      render_core = 0;
+      if (n3ds && video_thread_start(2) == 0)
+         render_core = 2;
+      else if (video_thread_start(1) == 0)
+         render_core = 1;
+      if (!render_core)
          opt_core2 = 0;   /* could not start: keep drawing on the main core */
       else
-         video_thread_set_frame_hook(frame_hook, NULL);   /* screen copy on core 2 too */
+         video_thread_set_frame_hook(frame_hook, NULL);   /* screen copy on that core too */
    }
    else if (!opt_core2 && video_thread_enabled)
+   {
       video_thread_stop();
+      render_core = 0;
+   }
 }
 
 static void d3_set_style(int style)
@@ -3546,6 +3560,7 @@ resume:
 static float work_ms_avg = 16.0f;   /* main loop time per frame (smoothed) */
 static float emu_ms_avg = 12.0f;    /* the same without waiting for core 2 */
 static int   heavy_frames;
+static int   over_frames;    /* pictures in a row core 2 drew too slowly */
 static bool skip_heavy;      /* core 2 too slow for every frame */
 static int  skip_fits;       /* drawn pictures, for skip_hist */
 static u8   skip_hist[8];    /* frames skipped needed by the last 8 drawn pictures */
@@ -3561,14 +3576,22 @@ static bool frame_skip_plan(void)
       /* too slow if core 2 can't draw a frame in a frame's time, or the
        * whole frame (emulation + showing it) takes longer than 1/60 s */
       u32 c2 = video_thread_last_render_us() + video_thread_last_hook_us();
-      if (!skip_heavy && (c2 > 15500 || work_ms_avg > 16.9f))
+      /* One picture over budget (a hit flash, a burst of new tiles) used to
+       * switch to drawing every other frame for at least 2 seconds. Now a
+       * short spike only costs that frame a small wait: half-rate drawing
+       * starts after 3 slow pictures in a row (or a slow average), and
+       * ends after half a second once a full-rate frame fits again. */
+      if (!skip_heavy)
       {
-         skip_heavy = true;
-         heavy_frames = 0;
+         over_frames = c2 > 15500 ? over_frames + 1 : 0;
+         if (over_frames >= 3 || work_ms_avg > 16.9f)
+         {
+            skip_heavy = true;
+            heavy_frames = 0;
+            over_frames = 0;
+         }
       }
-      /* leave only when a full-rate frame clearly fits on both cores, and
-       * not before 2 seconds, so it doesn't flap on and off */
-      else if (skip_heavy && ++heavy_frames > 120 && c2 < 13500 && emu_ms_avg < 13.5f)
+      else if (++heavy_frames > 30 && c2 < 13500 && emu_ms_avg < 13.5f)
          skip_heavy = false;
    }
    else
@@ -3920,7 +3943,7 @@ static void run_game(void)
                   (t_blit_acc / TICKS_PER_MS + present_us_acc / 1000.0) / dw);
             h.stat_label[1] = "Waits";
             snprintf(h.stat_value[1], 40, "%.1f ms for core 2", c2_wait_us / 1000.0 / frames);
-            h.stat_label[2] = "Core 2";
+            h.stat_label[2] = render_core == 2 ? "Core 3" : "Core 2";
             if (video_thread_enabled)
                snprintf(h.stat_value[2], 40, "draw %.1f ms   copy %.1f ms",
                      c2_draw_us / 1000.0 / dw, c2_copy_us / 1000.0 / dw);
