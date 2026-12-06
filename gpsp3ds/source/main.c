@@ -164,6 +164,7 @@ static int opt_crt;           /* screen effect (GPU display): 0 Off, 1 Scanlines
 #define FX_COUNT 6
 static int opt_overlay;       /* 1: draw overlay.png (or overlays/<game>.png) over the top screen */
 static int opt_audio_stretch = 1; /* slow the sound down instead of crackling */
+static int opt_pace_screen = 1;   /* pace the game to the screen (smooth), not the sound (exact GBA speed) */
 static int opt_gapfill = 1;   /* 3D: fill seams between layers */
 static int opt_lowprio;       /* core-2 render thread below system services (slower: off) */
 static int opt_profiler = 1;
@@ -465,6 +466,8 @@ static void config_load(void)
          opt_crt = clampi(atoi(eq), 0, FX_COUNT - 1);
       else if (!strcmp(line, "audio_stretch"))
          opt_audio_stretch = atoi(eq) ? 1 : 0;
+      else if (!strcmp(line, "pace_screen"))
+         opt_pace_screen = atoi(eq) ? 1 : 0;
       else if (!strcmp(line, "3d_gap_fill"))
          opt_gapfill = atoi(eq) ? 1 : 0;
       else if (!strcmp(line, "core2_low_prio"))
@@ -501,6 +504,7 @@ static void config_save(void)
          cur_dir, opt_frameskip, opt_profiler, opt_colorcorr, opt_core2, opt_display, opt_gpu,
          opt_slot, opt_smooth, opt_audio_stretch, opt_lowprio, opt_sat, opt_bright, opt_gapfill, opt_crt,
          opt_ff_toggle, opt_ff_speed, opt_overlay, opt_update, opt_rtc, opt_rtc_days, opt_rtc_hours, opt_intro, opt_bottom);
+   fprintf(f, "pace_screen=%d\n", opt_pace_screen);
    /* no menu entries for these: written even when empty so they can be found */
    fprintf(f, "save_dir=%s\nstate_dir=%s\nsave_ext=%s\n", opt_save_dir, opt_state_dir, opt_save_ext);
    {
@@ -2933,7 +2937,7 @@ enum {
    /* 3D */
    M_3D, M_3DPCT, M_3DMETHOD, M_3DSMART, M_3DSTYLE, M_L0, M_L1, M_L2, M_L3, M_SPRITE, M_FOCUS, M_TILT, M_GAPFILL, M_PERGAME, M_3DRESET,
    /* Speed */
-   M_SKIP, M_ASTRETCH, M_FFMODE, M_FFSPEED,
+   M_SKIP, M_ASTRETCH, M_PACE, M_FFMODE, M_FFSPEED,
    /* Keys */
    M_KPERGAME, M_K0, M_K1, M_K2, M_K3, M_K4, M_K5, M_K6, M_K7, M_K8, M_K9, M_KRESET,
    /* System */
@@ -3103,6 +3107,7 @@ static void menu_build(int tab)
       case 3:
          mrow_choice(M_SKIP, "Frame skip", opt_frameskip ? "Auto" : "Off", "Auto: if a frame can't be drawn in time,\nskip drawing it so the game stays at 60.");
          mrow_choice(M_ASTRETCH, "Audio when slow", opt_audio_stretch ? "Stretch" : "Normal", "Stretch: if the game runs slow, slow the\nsound down instead of crackling.");
+         mrow_choice(M_PACE, "Frame pacing", opt_pace_screen ? "Screen" : "Sound", "Screen: smooth (sound 0.2% faster).\nSound: exact GBA speed, can judder.");
          {
             static const char *speeds[4] = { "Max", "2x", "3x", "4x" };
             static char ffh[96];
@@ -3302,6 +3307,7 @@ static const char *menu_change(int id, int dir, bool has_value, int value)
          break;
       case M_SKIP:     opt_frameskip ^= 1; break;
       case M_ASTRETCH: opt_audio_stretch ^= 1; break;
+      case M_PACE:     opt_pace_screen ^= 1; break;
       case M_FFMODE:   opt_ff_toggle ^= 1; ff_on = false; break;
       case M_K0: case M_K1: case M_K2: case M_K3: case M_K4:
       case M_K5: case M_K6: case M_K7: case M_K8: case M_K9:
@@ -3822,20 +3828,33 @@ static float audio_rate_cur = AUDIO_RATE;
 
 static float audio_q_avg = AUDIO_TARGET;
 
-/* Called once per frame. Normally the game is paced by the sound, so the
- * queue stays near AUDIO_TARGET and the rate is untouched. If the game
- * can't keep up, the queue runs low: the sound is then slowed to the speed
- * the game actually manages, smoothly, so it never runs dry (crackle). */
+/* Frame pacing "Screen": one game frame per refresh of the top screen,
+ * counted by citro3d's VBlank hook (so only with the GPU set up). */
+static bool pace_screen_on(void)
+{
+   return opt_pace_screen && gpu_ok;
+}
+
+/* With screen pacing the game runs at the screen's ~59.83 Hz instead of
+ * the GBA's 59.73 Hz, so it makes its sound ~0.17% faster than 32768 Hz.
+ * The sound is played that much faster too (far too little to hear),
+ * steered on the queue length; otherwise the queue fills up and frames of
+ * sound get dropped (clicks). Starts at the expected 0.165%. */
+static float audio_drc = 0.00165f;
+
+/* Called once per frame. Paced by the sound, the queue stays near
+ * AUDIO_TARGET and the rate is untouched; paced by the screen, the rate
+ * follows the queue (above). If the game can't keep up, the queue runs
+ * low: the sound is then slowed to the speed the game actually manages,
+ * smoothly, so it never runs dry (crackle). */
 static void audio_stretch_update(float work_ms)
 {
-   float rate;
+   float rate, step = AUDIO_RATE * 0.01f;
    work_ms_avg += (work_ms - work_ms_avg) * 0.08f;
    if (!audio_ok)
       return;
    audio_q_avg += ((float)audio_queued() - audio_q_avg) * 0.02f;
-   if (!opt_audio_stretch || audio_q_avg >= 3.0f)
-      rate = AUDIO_RATE;
-   else
+   if (opt_audio_stretch && audio_q_avg < 3.0f)
    {
       /* 3 buffers queued -> full speed, 1.5 -> 60% (balance point found
        * automatically: a lower rate lets the queue grow again) */
@@ -3844,7 +3863,18 @@ static void audio_stretch_update(float work_ms)
       if (f > 1.0f) f = 1.0f;
       rate = AUDIO_RATE * f;
    }
-   if (fabsf(rate - audio_rate_cur) > AUDIO_RATE * 0.01f || (rate == AUDIO_RATE && audio_rate_cur != AUDIO_RATE))
+   else if (pace_screen_on())
+   {
+      float err = audio_q_avg - AUDIO_TARGET;   /* buffers over (+) or under (-) */
+      audio_drc += err * 0.000002f;
+      if (audio_drc < -0.004f) audio_drc = -0.004f;
+      if (audio_drc >  0.006f) audio_drc =  0.006f;
+      rate = AUDIO_RATE * (1.0f + audio_drc + err * 0.0005f);
+      step = 0.5f;   /* follow small changes */
+   }
+   else
+      rate = AUDIO_RATE;
+   if (fabsf(rate - audio_rate_cur) > step || (rate == AUDIO_RATE && audio_rate_cur != AUDIO_RATE))
    {
       audio_rate_cur = rate;
       ndspChnSetRate(0, rate);
@@ -3853,6 +3883,7 @@ static void audio_stretch_update(float work_ms)
 
 static void run_game(void)
 {
+   u32 vblank_seen = gpu_ok ? C3D_FrameCounter(0) : 0;   /* screen pacing: last refresh waited for */
    u64 t_frame0 = svcGetSystemTick(), t_win0 = t_frame0;
    u64 t_core = 0, t_wait = 0, t_rest = 0;
    u64 c2_draw_us = 0, c2_copy_us = 0, c2_wait_us = 0;
@@ -4017,9 +4048,29 @@ static void run_game(void)
          }
       }
 
+      /* Pace to the screen: wait for the next refresh of the top screen, so
+       * each refresh shows a new picture. Paced to the sound (59.73 Hz)
+       * against a screen at ~59.83 Hz, a picture now and then stayed up
+       * for two refreshes, seen as a brief judder at a full 60 fps. If a
+       * refresh already went by during this frame (a slow frame), go on at
+       * once. Give up after 40 ms: the screens may stop while the 3DS goes
+       * to sleep, and an endless wait here would keep it from sleeping.
+       * With little sound queued (a game just started, or after a stall)
+       * don't wait either: the next frames refill the queue at once, so
+       * the sound doesn't run dry or get stretched. */
+      if (pace_screen_on())
+      {
+         if (!audio_ok || audio_queued() >= AUDIO_TARGET - 2)
+         {
+            u64 give_up = svcGetSystemTick() + (u64)(TICKS_PER_MS * 40);
+            while (C3D_FrameCounter(0) == vblank_seen && svcGetSystemTick() < give_up)
+               svcSleepThread(250000);
+         }
+         vblank_seen = C3D_FrameCounter(0);
+      }
       /* Pace to the audio: keep a few buffers queued. When the game can't
        * keep up the queue is already short and we don't wait at all. */
-      if (audio_ok)
+      else if (audio_ok)
       {
          /* At most 3 frames: when the lid closes the system stops the DSP
           * before we get to aptMainLoop(), so the queue never drains, and
@@ -4117,7 +4168,7 @@ static void run_game(void)
             else
                snprintf(h.stat_value[3], 40, "%s, every frame", GPU_ACTIVE ? "GPU" : "CPU copy");
             h.stat_label[4] = "Audio";
-            snprintf(h.stat_value[4], 40, "gaps %lu/s   speed %.0f%%",
+            snprintf(h.stat_value[4], 40, "gaps %lu/s   speed %.1f%%",
                   (unsigned long)(audio_underruns - prev_underruns), audio_rate_cur * 100.0 / AUDIO_RATE);
             h.stat_label[5] = "Emulator";
             snprintf(h.stat_value[5], 40, "%.38s", core_msg);
